@@ -22,6 +22,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+from open_skeleton.console import use_utf8_output
+
 ROOT = Path(__file__).resolve().parent.parent
 SKIP = frozenset({".git", ".venv", "node_modules", ".open-skeleton", "build", "dist"})
 # A tab, form feed, vertical tab, backspace or bell has no business in prose;
@@ -30,6 +32,7 @@ FORBIDDEN = {7: "\a", 8: "\b", 9: "\t", 11: "\v", 12: "\f"}
 
 
 def main() -> int:
+    use_utf8_output()
     failures: list[str] = []
     for path in sorted(ROOT.rglob("*.md")):
         if SKIP & set(path.relative_to(ROOT).parts):

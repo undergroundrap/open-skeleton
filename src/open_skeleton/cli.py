@@ -16,6 +16,7 @@ from open_skeleton import __version__, reuse
 from open_skeleton.analysis import analyze_snapshot, decode_outcome, encode_outcome
 from open_skeleton.audit import audit_claims
 from open_skeleton.benchmark import run_benchmark
+from open_skeleton.console import use_utf8_output
 from open_skeleton.dashboard import serve_dashboard
 from open_skeleton.exports import (
     export_analysis_jsonl,
@@ -1313,37 +1314,8 @@ def _serve(args: argparse.Namespace) -> int:
     return 0
 
 
-def _use_utf8_output() -> None:
-    """Write answers as UTF-8 whatever the console's own encoding is.
-
-    Every file this tool writes is UTF-8 already; standard output was not.
-    On a Windows console that meant an em dash left as the single cp1252 byte
-    `\x97`, so a caller decoding the output as UTF-8 -- which is what a caller
-    does -- got a decode error or a replacement character, and a quoted
-    message stopped being the string it quoted.
-
-    That matters more here than it looks. The point of these commands is to
-    hand an exact message to something that will search for it, and a message
-    that arrives mangled is worse than one that never arrived: it looks
-    usable. JSON output was always correct, because JSON escapes non-ASCII;
-    the text form is what needed fixing.
-
-    A redirected stream in a test has no `reconfigure`, and a closed or
-    detached one raises. Both are left alone.
-    """
-
-    for stream in (sys.stdout, sys.stderr):
-        reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is None:
-            continue
-        try:
-            reconfigure(encoding="utf-8")
-        except (ValueError, OSError):
-            continue
-
-
 def main(argv: Sequence[str] | None = None) -> int:
-    _use_utf8_output()
+    use_utf8_output()
     parser = _parser()
     args = parser.parse_args(argv)
     try:

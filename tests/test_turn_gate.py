@@ -24,7 +24,10 @@ import sys
 from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest import TestCase
+from typing import Any
+from unittest import TestCase, mock
+
+from open_skeleton.audit import Finding
 
 _MODULE_PATH = Path(__file__).resolve().parents[1] / "scripts" / "turn_gate.py"
 _SPEC = importlib.util.spec_from_file_location("turn_gate", _MODULE_PATH)
@@ -215,3 +218,142 @@ class TurnGateTests(TestCase):
             (root / "app.py").write_text("value = 1\n", encoding="utf-8")
             with self.assertRaises(ValueError):
                 turn_gate.resolve_state_dir(root, root / "state")
+
+
+class AdvisoryAuditTests(TestCase):
+    """An audit finding is read once, not failed on forever.
+
+    The audit marks places to read before trusting a count, and says so: it
+    exits zero unless asked to be strict. This gate made every finding a
+    failure, and was red on its own repository for months over a ledger that
+    owns its schema and a dashboard that owns its routes. Across twelve
+    repositories nobody here tuned against, every finding was a module that
+    owns its concern.
+
+    The audit's heuristics are tested where they live. These replace them with
+    a fixed finding, because what is under test is what the gate does with one.
+    """
+
+    FINDING = Finding(
+        check="single-file-category",
+        category="storage_schema",
+        detail="5 of 5 claims that name a single file come from `store.py`.",
+        claim_ids=("c1", "c2", "c3", "c4", "c5"),
+        subject="store.py",
+    )
+
+    def _gate(
+        self, root: Path, state: Path, findings: tuple[Finding, ...], **options: Any
+    ) -> tuple[int, str]:
+        captured = io.StringIO()
+        with (
+            mock.patch.object(turn_gate, "audit_claims", return_value=findings),
+            redirect_stdout(captured),
+        ):
+            code: int = turn_gate.run(root, state, [], [], True, 0.95, 0.0, **options)
+        return code, captured.getvalue()
+
+    def _workspace(self, temporary: str) -> tuple[Path, Path]:
+        root = Path(temporary) / "repo"
+        root.mkdir()
+        (root / "store.py").write_text("VALUE = 1\n", encoding="utf-8")
+        state = Path(temporary) / "state"
+        state.mkdir()
+        return root, state
+
+    def test_a_finding_is_shown_in_the_run_it_appears_and_passes(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root, state = self._workspace(temporary)
+            code, output = self._gate(root, state, (self.FINDING,))
+        self.assertEqual(code, 0, "an advisory finding failed the gate")
+        self.assertIn("advisory, shown once", output)
+        self.assertIn("store.py", output)
+
+    def test_the_same_finding_is_not_shown_again(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root, state = self._workspace(temporary)
+            self._gate(root, state, (self.FINDING,))
+            code, output = self._gate(root, state, (self.FINDING,))
+        self.assertEqual((code, output), (0, ""), "a finding already reported spoke again")
+
+    def test_its_counts_moving_does_not_make_it_new(self) -> None:
+        # The detail carries counts that change with every edit. Keying on it
+        # would re-report the same concentration whenever a table was added.
+        moved = Finding(
+            check=self.FINDING.check,
+            category=self.FINDING.category,
+            detail="9 of 9 claims that name a single file come from `store.py`.",
+            claim_ids=tuple(f"c{index}" for index in range(9)),
+            subject=self.FINDING.subject,
+        )
+        with TemporaryDirectory() as temporary:
+            root, state = self._workspace(temporary)
+            self._gate(root, state, (self.FINDING,))
+            _code, output = self._gate(root, state, (moved,))
+        self.assertEqual(output, "")
+
+    def test_a_concentration_that_moves_to_another_file_is_new(self) -> None:
+        elsewhere = Finding(
+            check=self.FINDING.check,
+            category=self.FINDING.category,
+            detail="5 of 5 claims that name a single file come from `other.py`.",
+            claim_ids=self.FINDING.claim_ids,
+            subject="other.py",
+        )
+        with TemporaryDirectory() as temporary:
+            root, state = self._workspace(temporary)
+            self._gate(root, state, (self.FINDING,))
+            _code, output = self._gate(root, state, (elsewhere,))
+        self.assertIn("other.py", output)
+
+    def test_a_finding_that_goes_away_and_comes_back_is_shown_again(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root, state = self._workspace(temporary)
+            self._gate(root, state, (self.FINDING,))
+            self._gate(root, state, ())
+            _code, output = self._gate(root, state, (self.FINDING,))
+        self.assertIn("store.py", output)
+
+    def test_strict_fails_on_every_finding_every_run(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root, state = self._workspace(temporary)
+            first, _ = self._gate(root, state, (self.FINDING,), strict_audit=True)
+            second, output = self._gate(root, state, (self.FINDING,), strict_audit=True)
+        self.assertEqual((first, second), (1, 1))
+        self.assertIn("store.py", output, "a strict failure has to say why")
+
+    def test_an_unreadable_record_reports_again_rather_than_failing(self) -> None:
+        with TemporaryDirectory() as temporary:
+            root, state = self._workspace(temporary)
+            (state / turn_gate.ADVISORY_SEEN_FILE).write_text("{not json", encoding="utf-8")
+            code, output = self._gate(root, state, (self.FINDING,))
+        self.assertEqual(code, 0)
+        self.assertIn("store.py", output)
+
+    def test_thin_coverage_is_shown_once_too(self) -> None:
+        # The heading said "reported once" for months while printing on every
+        # run, so a repository with an unindexed language saw it every turn.
+        with TemporaryDirectory() as temporary:
+            root, state = self._workspace(temporary)
+            (root / "main.hum").write_text("fn main() {}\n", encoding="utf-8")
+            first_code, first = self._gate(root, state, ())
+            second_code, second = self._gate(root, state, ())
+        self.assertEqual((first_code, second_code), (0, 0))
+        self.assertIn("thin coverage", first)
+        self.assertEqual(second, "", "thin coverage spoke again on an unchanged repository")
+
+    def test_a_required_language_still_fails_every_run(self) -> None:
+        # Shown-once is for advice. A requirement the work does not meet is a
+        # verdict, and a verdict that went quiet after one turn would be a
+        # gate anyone could pass by running it twice.
+        with TemporaryDirectory() as temporary:
+            root, state = self._workspace(temporary)
+            (root / "main.hum").write_text("fn main() {}\n", encoding="utf-8")
+            codes = []
+            for _ in range(2):
+                with (
+                    mock.patch.object(turn_gate, "audit_claims", return_value=()),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    codes.append(turn_gate.run(root, state, [], ["Hum"], True, 0.95, 0.0))
+        self.assertEqual(codes, [1, 1])

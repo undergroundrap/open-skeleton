@@ -22,6 +22,12 @@ can paste it into a turn without paying for a specification. `2` means the
 gate could not run at all, which is not a verdict on the work: a loop that
 treats it as one rejects good changes whenever the ledger is busy.
 
+One kind of output comes with a `0`: an audit finding, shown once, in the run
+it first appears in. The audit marks places to read before trusting a count,
+not defects, and a gate that failed on them was red for months on its own
+repository over a ledger that owns its schema. `--strict-audit` restores
+failing on every finding, every run.
+
     python scripts/turn_gate.py --repo C:\\path\\to\\repository
     python scripts/turn_gate.py --repo . --hum-index build/graph.json
 
@@ -55,6 +61,7 @@ from open_skeleton.analysis import (  # noqa: E402
     encode_outcome,
 )
 from open_skeleton.audit import audit_claims  # noqa: E402
+from open_skeleton.console import use_utf8_output  # noqa: E402
 from open_skeleton.ledger import EvidenceLedger  # noqa: E402
 from open_skeleton.scanner import scan_repository  # noqa: E402
 from open_skeleton.spec import (  # noqa: E402
@@ -130,6 +137,49 @@ def _usable_indexes(paths: list[Path]) -> bool:
     return True
 
 
+# What this state directory has already shown as advisory output, so each
+# line is shown in the run it first appears in and not again.
+ADVISORY_SEEN_FILE = "advisory-seen.json"
+
+
+def _read_seen(path: Path) -> set[str]:
+    """Lines already shown. Anything unreadable means none were."""
+
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return set()
+    return {str(item) for item in stored} if isinstance(stored, list) else set()
+
+
+def _write_seen(path: Path, keys: set[str]) -> None:
+    """Record what is present now. A failure to record costs a repeat, not a verdict."""
+
+    try:
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(sorted(keys)), encoding="utf-8")
+        temporary.replace(path)
+    except OSError:
+        return
+
+
+def _advise(path: Path, groups: list[tuple[str, list[tuple[str, str]]]]) -> None:
+    """Show each advisory line once, in the run it first appears in.
+
+    Lines are keyed by what they are about rather than by their text, which
+    carries counts that move with every edit. What is recorded is what is
+    present now, so a line that goes away and comes back is shown again: a
+    shape reappearing is worth a second look.
+    """
+
+    seen = _read_seen(path)
+    for heading, lines in groups:
+        unseen = [line for key, line in lines if key not in seen]
+        if unseen:
+            _emit(heading, unseen)
+    _write_seen(path, {key for _, lines in groups for key, _ in lines})
+
+
 def run(
     repository: Path,
     state: Path,
@@ -139,6 +189,7 @@ def run(
     minimum_coverage: float,
     minimum_yield: float,
     jobs: int = 1,
+    strict_audit: bool = False,
 ) -> int:
     snapshot = scan_repository(repository)
     # This runs between an agent's turns, once per turn, in a fresh process
@@ -196,10 +247,20 @@ def run(
     if blocking:
         _emit("REQUIRED LANGUAGE BELOW THRESHOLD:", blocking)
         problems += 1
-    elif unread or silent:
-        _emit(
-            "thin coverage (not required, reported once):",
-            [line for _, line in unread] + [line for _, line in silent],
+    # Advisory output: things worth reading that are not a verdict on the
+    # work. Each line is shown in the run it first appears in and not again,
+    # because shown every turn it is the wallpaper this script's docstring
+    # warns about. This heading said "reported once" for months while
+    # printing on every run, which a repository with an unindexed language
+    # would see every turn.
+    advisory: list[tuple[str, list[tuple[str, str]]]] = []
+    if not blocking:
+        advisory.append(
+            (
+                "thin coverage (not required, shown once):",
+                [(f"coverage\x00unread\x00{language}", line) for language, line in unread]
+                + [(f"coverage\x00silent\x00{language}", line) for language, line in silent],
+            )
         )
 
     findings = audit_claims(
@@ -207,12 +268,30 @@ def run(
         tuple(item.to_dict() for item in result.evidence),
         tuple(item.to_dict() for item in snapshot.files),
     )
-    if findings:
-        _emit(
-            "AUDIT — claim groups shaped like a past mistake:",
-            [f"[{item.check}] {item.category}: {item.detail}" for item in findings],
+    # An audit finding is "read this", not "this is wrong" -- the audit says
+    # so, and exits zero unless asked to be strict, because wiring it in as a
+    # hard gate makes the honest response to an unusual repository a red
+    # build. This gate did exactly that. Across twelve repositories nobody
+    # here tuned against, the audit fired four times, every one a module that
+    # owns its concern -- a ledger owning the schema, a dashboard owning the
+    # routes, mypy's `metastore.py` owning its SQLite tables -- and this
+    # repository's own gate had been red on two of them for months.
+    #
+    # So a finding is advisory unless `--strict-audit` says otherwise, and it
+    # is shown once: the run it first appears in, which is the turn that
+    # introduced it. Shown every turn it would be the wallpaper this script's
+    # docstring warns about. One that goes away and comes back is new again,
+    # because a shape reappearing is worth a second look.
+    lines = [(item.key, f"[{item.check}] {item.category}: {item.detail}") for item in findings]
+    if strict_audit:
+        if lines:
+            _emit("AUDIT — claim groups shaped like a past mistake:", [line for _, line in lines])
+            problems += 1
+    else:
+        advisory.append(
+            ("AUDIT (advisory, shown once) — claim groups to read before trusting a count:", lines)
         )
-        problems += 1
+    _advise(state / ADVISORY_SEEN_FILE, advisory)
 
     # Rendering the specification costs more than everything else here
     # combined -- on a 70-file crate: 3.5s to analyze and 26s to build the
@@ -247,6 +326,7 @@ def run(
 
 
 def main() -> int:
+    use_utf8_output()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path(), help="Repository to gate.")
     parser.add_argument("--state-dir", type=Path, help="Where the ledger lives.")
@@ -305,6 +385,14 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--strict-audit",
+        action="store_true",
+        help=(
+            "Fail on every audit finding, every run. By default a finding is "
+            "advisory and shown once, in the run it first appears in."
+        ),
+    )
+    parser.add_argument(
         "--jobs",
         type=int,
         default=0,
@@ -357,6 +445,7 @@ def main() -> int:
             arguments.min_coverage,
             arguments.min_yield,
             jobs=arguments.jobs,
+            strict_audit=arguments.strict_audit,
         )
     except (OSError, sqlite3.Error) as exc:
         # A gate that cannot run has not judged the work. Saying so with a

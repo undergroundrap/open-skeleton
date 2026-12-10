@@ -30,6 +30,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from open_skeleton.console import use_utf8_output
+
 ROOT = Path(__file__).resolve().parent.parent
 TARGETS = ("src", "tests", "benchmarks")
 
@@ -60,6 +62,7 @@ def _checks(fix: bool) -> tuple[Check, ...]:
 
 
 def main() -> int:
+    use_utf8_output()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--full",

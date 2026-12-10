@@ -118,11 +118,23 @@ class Finding:
     category: str
     detail: str
     claim_ids: tuple[str, ...]
+    # What the finding is about beyond its category, when there is one: the
+    # file a concentrated category comes from. Kept apart from `detail`, which
+    # carries counts that move with every edit, so that "the same finding as
+    # last time" can be asked without parsing a sentence.
+    subject: str = ""
+
+    @property
+    def key(self) -> str:
+        """The same finding, whatever its counts have become since."""
+
+        return "\x00".join((self.check, self.category, self.subject))
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "check": self.check,
             "category": self.category,
+            "subject": self.subject,
             "detail": self.detail,
             "claim_ids": list(self.claim_ids),
             "claims": len(self.claim_ids),
@@ -271,6 +283,7 @@ def audit_claims(
                             "rather than a property of the code."
                         ),
                         claim_ids=tuple(str(item.get("claim_id", "")) for item, _ in anchored),
+                        subject=path,
                     )
                 )
 

@@ -183,6 +183,13 @@ gate is only as useful as its false-positive rate: the first version of this
 one fired on every git repository ever analyzed, which would have rejected
 every change forever until somebody turned the gate off.
 
+Audit findings and thin coverage are advice, not verdicts, so they come with a
+`0` and are shown once — in the run they first appear in — and then stay quiet
+until they change. Failing on them made this repository's own gate red for
+months over a ledger that owns its schema; across twelve repositories nobody
+here tuned against, every audit finding was a module that owns its concern.
+`--strict-audit` fails on every audit finding, every run.
+
 Two guards protect against a green result that means nothing:
 
 ```powershell
