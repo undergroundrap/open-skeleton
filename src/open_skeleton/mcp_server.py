@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import defaultdict
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -79,11 +80,53 @@ class OpenSkeletonService:
         category: str | None = None,
         limit: int = 100,
     ) -> list[dict[str, Any]]:
-        """List atomic claims from the latest snapshot with evidence identifiers."""
+        """List atomic claims from the latest snapshot with evidence identifiers.
 
-        return self.ledger.list_claims(
-            self._latest_snapshot_id(), status=status, category=category, limit=limit
-        )
+        `stale` is answered differently from every other status, because no
+        claim is ever stored as stale. A claim belongs to the snapshot that
+        made it; when a later snapshot changes what it rested on, that is
+        recorded beside it as a projection, not written into it. Filtering the
+        latest snapshot's claims by `stale` therefore matched nothing, ever --
+        while `project_status` reported a stale count from the projection, so
+        an agent following this tool's own documented filter was told there
+        were twelve stale claims and handed none of them.
+        """
+
+        snapshot_id = self._latest_snapshot_id()
+        if status == "stale":
+            return self._stale_claims(snapshot_id, category=category, limit=limit)
+        return self.ledger.list_claims(snapshot_id, status=status, category=category, limit=limit)
+
+    def _stale_claims(
+        self, snapshot_id: str, *, category: str | None, limit: int
+    ) -> list[dict[str, Any]]:
+        """Earlier claims this snapshot no longer supports, in the shape of any claim.
+
+        Each comes back as the claim it was, with its receipts, so a reader can
+        see what was said and what it rested on; `status` is `stale`,
+        `snapshot_id` names the snapshot that made it, and `stale_reason` says
+        what moved.
+        """
+
+        projected = [
+            row
+            for row in self.ledger.stale_claims(snapshot_id)
+            if category is None or row["category"] == category
+        ][: max(0, limit)]
+        by_snapshot: dict[str, list[str]] = defaultdict(list)
+        for row in projected:
+            by_snapshot[str(row["snapshot_id"])].append(str(row["claim_id"]))
+        originals: dict[str, dict[str, Any]] = {}
+        for origin, claim_ids in by_snapshot.items():
+            for claim in self.ledger.claims_by_ids(origin, claim_ids):
+                originals[str(claim["claim_id"])] = claim
+        stale: list[dict[str, Any]] = []
+        for row in projected:
+            claim = dict(originals.get(str(row["claim_id"]), row))
+            claim["status"] = "stale"
+            claim["stale_reason"] = row["reason"]
+            stale.append(claim)
+        return stale
 
     def list_contracts(
         self,

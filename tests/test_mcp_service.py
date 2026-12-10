@@ -122,3 +122,67 @@ class ContractToolTests(TestCase):
             service = self._service(Path(temporary))
             self.assertTrue(callable(service.list_contracts))
             self.assertIn("list_contracts", dir(service))
+
+
+class StaleClaimListingTests(TestCase):
+    """`list_claims(status="stale")` returns what `project_status` counts.
+
+    No claim is ever stored as stale. A later snapshot records beside an older
+    claim that what it rested on has changed, and the stale count is read from
+    that record. Filtering the latest snapshot's own claims by `stale` matched
+    nothing, so the tool reported twelve stale claims and returned none; the
+    dashboard's Stale tile said 12 above a filter that said "No matching
+    findings."
+    """
+
+    SOURCE = (
+        "from fastapi import FastAPI\n"
+        "app = FastAPI()\n"
+        "@app.get('/items')\n"
+        "def items():\n"
+        "    return []\n"
+    )
+
+    def _service_after_an_edit(self, workspace: Path) -> OpenSkeletonService:
+        root = workspace / "repo"
+        root.mkdir()
+        (root / "api.py").write_text(self.SOURCE, encoding="utf-8")
+        service = OpenSkeletonService(root, workspace / "state")
+        service.refresh_analysis()
+        (root / "api.py").write_text(
+            self.SOURCE + "@app.get('/more')\ndef more():\n    return []\n", encoding="utf-8"
+        )
+        service.refresh_analysis()
+        return service
+
+    def test_the_stale_filter_returns_what_the_status_counts(self) -> None:
+        with TemporaryDirectory() as temporary:
+            service = self._service_after_an_edit(Path(temporary))
+            counted = service.project_status()["stale_claim_count"]
+            listed = service.list_claims(status="stale", limit=5_000)
+        self.assertGreater(counted, 0, "the edit made nothing stale; this test checks nothing")
+        self.assertEqual(len(listed), counted)
+
+    def test_a_stale_claim_comes_back_as_the_claim_it_was(self) -> None:
+        with TemporaryDirectory() as temporary:
+            service = self._service_after_an_edit(Path(temporary))
+            latest = service.project_status()["snapshot_id"]
+            listed = service.list_claims(status="stale", limit=5_000)
+        self.assertTrue(listed)
+        for claim in listed:
+            self.assertEqual(claim["status"], "stale")
+            self.assertTrue(claim["stale_reason"], "a stale claim has to say what moved")
+            self.assertNotEqual(
+                claim["snapshot_id"], latest, "it belongs to the snapshot that made it"
+            )
+            self.assertIn("supporting_evidence", claim, "the receipts it rested on are part of it")
+
+    def test_the_category_filter_applies_to_stale_claims_too(self) -> None:
+        with TemporaryDirectory() as temporary:
+            service = self._service_after_an_edit(Path(temporary))
+            everything = service.list_claims(status="stale", limit=5_000)
+            category = everything[0]["category"]
+            narrowed = service.list_claims(status="stale", category=category, limit=5_000)
+        self.assertTrue(narrowed)
+        self.assertEqual({item["category"] for item in narrowed}, {category})
+        self.assertLessEqual(len(narrowed), len(everything))
